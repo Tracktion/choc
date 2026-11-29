@@ -64118,16 +64118,36 @@ struct QuickJSContext  : public Context::Pimpl
         }
     }
 
+    /// QuickJS calls this from its C code, so it mustn't throw: unwinding through those
+    /// frames would skip their clean-up (leaking e.g. the module name). Instead, a failure
+    /// leaves a pending exception and returns nullptr, which is reported when the outer
+    /// evaluation fails.
     static JSModuleDef* moduleLoaderFunc (JSContext* ctx, const char* moduleName, void* resolveModule)
     {
-        auto content = (*static_cast<Context::ReadModuleContentFn*> (resolveModule)) (std::string_view (moduleName));
+        std::optional<std::string> content;
+
+        try
+        {
+            content = (*static_cast<Context::ReadModuleContentFn*> (resolveModule)) (std::string_view (moduleName));
+        }
+        catch (const std::exception& e)
+        {
+            JS_ThrowInternalError (ctx, "Error loading module '%s': %s", moduleName, e.what());
+            return nullptr;
+        }
 
         if (! content)
-            throw Error ("Cannot find module '" + std::string (moduleName) + "'");
+        {
+            JS_ThrowReferenceError (ctx, "Cannot find module '%s'", moduleName);
+            return nullptr;
+        }
 
         auto result = ValuePtr (JS_Eval (ctx, content->data(), content->length(), moduleName,
                                          JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY), ctx);
-        result.throwIfError();
+
+        if (JS_IsException (result.get()))
+            return nullptr;
+
         return static_cast<JSModuleDef*> (JS_VALUE_GET_PTR (result.get()));
     }
 
@@ -64295,8 +64315,21 @@ struct QuickJSContext  : public Context::Pimpl
 
     static JSValue callbackFunction (JSContext* c, JSValueConst, int argc, JSValueConst* args, int magic)
     {
-        auto context = static_cast<QuickJSContext*> (JS_GetContextOpaque (c));
-        return context->invokeCallback (static_cast<uint32_t> (magic), args, argc);
+        // An exception mustn't unwind through the QuickJS C code that called this,
+        // so it's turned into a javascript exception (see moduleLoaderFunc)
+        try
+        {
+            auto context = static_cast<QuickJSContext*> (JS_GetContextOpaque (c));
+            return context->invokeCallback (static_cast<uint32_t> (magic), args, argc);
+        }
+        catch (const std::exception& e)
+        {
+            return JS_ThrowInternalError (c, "%s", e.what());
+        }
+        catch (...)
+        {
+            return JS_ThrowInternalError (c, "Unknown exception in native function");
+        }
     }
 
     JSValue invokeCallback (uint32_t magic, JSValueConst* args, int numArgs)
