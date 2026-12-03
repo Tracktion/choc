@@ -62,11 +62,16 @@ private:
     ProvideInputFn provideInput;
     HandleOutputFn handleOutput;
     std::thread renderThread;
+    AudioMIDIBlockDispatcher::HandleMIDIMessageFn handleMIDIOutput = [] (uint32_t, choc::midi::MessageView) {};
 
     void start() override;
     void stop() override;
     void handleOutgoingMidiMessage (const void*, uint32_t) override {}
     void render();
+    void renderBlock (choc::buffer::ChannelArrayView<const float> audioInput,
+                      choc::buffer::ChannelArrayView<float> audioOutput,
+                      std::vector<AudioMIDIBlockDispatcher::MIDIMessage>& midiMessages,
+                      const std::vector<uint32_t>& midiMessageTimes);
 };
 
 
@@ -118,8 +123,10 @@ inline void RenderingAudioMIDIPlayer::render()
     choc::buffer::ChannelArrayBuffer<float> audioOutput (options.outputChannelCount, options.blockSize);
     std::vector<choc::midi::ShortMessage> midiMessages;
     std::vector<uint32_t> midiMessageTimes;
+    std::vector<AudioMIDIBlockDispatcher::MIDIMessage> midiMessageViews;
     midiMessages.reserve (512);
     midiMessageTimes.reserve (512);
+    midiMessageViews.reserve (512);
 
     for (;;)
     {
@@ -138,48 +145,81 @@ inline void RenderingAudioMIDIPlayer::render()
 
         CHOC_ASSERT (midiMessages.size() == midiMessageTimes.size());
 
-        if (auto totalNumMIDIMessages = static_cast<uint32_t> (midiMessages.size()))
-        {
-            auto frameRange = audioOutput.getFrameRange();
-            uint32_t midiStart = 0;
+        // (these just point at the data in midiMessages)
+        midiMessageViews.clear();
 
-            while (frameRange.start < frameRange.end)
-            {
-                auto chunkToDo = frameRange;
-                auto endOfMIDI = midiStart;
+        for (auto& m : midiMessages)
+            midiMessageViews.push_back ({ {}, {}, choc::midi::MessageView (m.data(), m.size()) });
 
-                while (endOfMIDI < totalNumMIDIMessages)
-                {
-                    auto eventTime = midiMessageTimes[endOfMIDI];
-
-                    if (eventTime > chunkToDo.start)
-                    {
-                        chunkToDo.end = eventTime;
-                        break;
-                    }
-
-                    ++endOfMIDI;
-                }
-
-                for (uint32_t i = midiStart; i < endOfMIDI; ++i)
-                    addMIDIEvent ({}, midiMessages[i].data(), midiMessages[i].size());
-
-                process (audioInput.getFrameRange (chunkToDo),
-                         audioOutput.getFrameRange (chunkToDo),
-                         true);
-
-                frameRange.start = chunkToDo.end;
-                midiStart = endOfMIDI;
-            }
-        }
-        else
-        {
-            process (audioInput, audioOutput, true);
-        }
+        renderBlock (audioInput, audioOutput, midiMessageViews, midiMessageTimes);
 
         if (! handleOutput (audioOutput))
             return;
     }
+}
+
+inline void RenderingAudioMIDIPlayer::renderBlock (choc::buffer::ChannelArrayView<const float> audioInput,
+                                                   choc::buffer::ChannelArrayView<float> audioOutput,
+                                                   std::vector<AudioMIDIBlockDispatcher::MIDIMessage>& midiMessages,
+                                                   const std::vector<uint32_t>& midiMessageTimes)
+{
+    // The MIDI messages are passed straight to the callbacks at the frames that
+    // the caller gave them, rather than going through the dispatcher's queue, which
+    // would re-time them using the real time that has elapsed between blocks.
+    const std::scoped_lock lock (callbackLock);
+
+    if (callbacks.empty())
+    {
+        audioOutput.clear();
+        return;
+    }
+
+    for (auto c : callbacks)
+        c->startBlock();
+
+    const auto numFrames = audioOutput.getNumFrames();
+    const auto numMIDIMessages = static_cast<uint32_t> (midiMessages.size());
+    auto frameRange = audioOutput.getFrameRange();
+    uint32_t midiStart = 0;
+
+    while (frameRange.start < frameRange.end)
+    {
+        auto chunkToDo = frameRange;
+        auto endOfMIDI = midiStart;
+
+        while (endOfMIDI < numMIDIMessages)
+        {
+            // (a time beyond the end of the block is delivered on its last frame)
+            auto eventTime = std::min (midiMessageTimes[endOfMIDI], numFrames - 1);
+
+            if (eventTime > chunkToDo.start)
+            {
+                chunkToDo.end = eventTime;
+                break;
+            }
+
+            ++endOfMIDI;
+        }
+
+        AudioMIDIBlockDispatcher::Block block { audioInput.getFrameRange (chunkToDo),
+                                                audioOutput.getFrameRange (chunkToDo),
+                                                choc::span<AudioMIDIBlockDispatcher::MIDIMessage> (midiMessages.data() + midiStart,
+                                                                                                   midiMessages.data() + endOfMIDI),
+                                                handleMIDIOutput };
+        bool replace = true;
+
+        for (auto c : callbacks)
+        {
+            c->processSubBlock (block, replace);
+            replace = false;
+        }
+
+        frameRange.start = chunkToDo.end;
+        midiStart = endOfMIDI;
+    }
+
+    for (auto c : callbacks)
+        c->endBlock();
 }
 
 } // namespace choc::audio::io
