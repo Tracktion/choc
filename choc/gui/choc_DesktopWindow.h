@@ -676,7 +676,10 @@ struct WindowClass
 {
     WindowClass (std::wstring name, WNDPROC wndProc)
     {
-        name += std::to_wstring (static_cast<uint32_t> (GetTickCount()));
+        // The tick count isn't unique for objects created in quick succession, but the address
+        // of this object is, even when there are multiple DLLs using this code in the process.
+        name += std::to_wstring (static_cast<uint32_t> (GetTickCount()))
+                  + L"_" + std::to_wstring (reinterpret_cast<uintptr_t> (this));
 
         moduleHandle = GetModuleHandle (nullptr);
         auto icon = (HICON) LoadImage (moduleHandle, IDI_APPLICATION, IMAGE_ICON,
