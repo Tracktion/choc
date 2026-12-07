@@ -138,6 +138,14 @@ public:
         /// need to.
         bool enableDefaultClipboardKeyShortcutsInSafari = true;
 
+        /// By default, javascript in the page is allowed to read the clipboard without
+        /// any prompt to the user. Set this to false to refuse it. The user can still copy
+        /// and paste in the page in the normal way (with the keyboard shortcuts or context
+        /// menu) either way.
+        /// On WebKit (Mac/Linux), this also stops javascript from copying to the clipboard
+        /// via document.execCommand().
+        bool enableJavascriptClipboardAccess = true;
+
         /// Describes a request that the page has made, which can be allowed or
         /// refused by the shouldAllowRequest callback.
         struct Request
@@ -170,10 +178,9 @@ public:
         /// are always allowed and aren't passed to this function. Any other navigation,
         /// including those triggered by calling navigate(), will be.
         ///
-        /// Be aware that the URIs you receive can include things like `about:blank`,
-        /// `about:srcdoc`, `data:` URIs, and the targets of redirects, so if you're
-        /// using this to restrict where the page can go, an allow-list is safer than
-        /// a deny-list.
+        /// Be aware that the URIs you receive can include things like `about:srcdoc`,
+        /// `data:` URIs, and the targets of redirects, so if you're using this to
+        /// restrict where the page can go, an allow-list is safer than a deny-list.
         ///
         /// Note that when a new window is allowed, what happens next is platform-specific:
         /// WebView2 will open a popup window, but WKWebView and WebKitGTK won't open one.
@@ -326,7 +333,7 @@ struct choc::ui::WebView::Pimpl
                                                       this);
 
         WebKitSettings* settings = webkit_web_view_get_settings (WEBKIT_WEB_VIEW (webview));
-        webkit_settings_set_javascript_can_access_clipboard (settings, true);
+        webkit_settings_set_javascript_can_access_clipboard (settings, options.enableJavascriptClipboardAccess);
 
         if (options.enableDebugMode)
         {
@@ -600,8 +607,8 @@ struct choc::ui::WebView::Pimpl
 
         id prefs = call<id> (config, "preferences");
         call<void> (prefs, "setValue:forKey:", getNSNumberBool (true), getNSString ("fullScreenEnabled"));
-        call<void> (prefs, "setValue:forKey:", getNSNumberBool (true), getNSString ("DOMPasteAllowed"));
-        call<void> (prefs, "setValue:forKey:", getNSNumberBool (true), getNSString ("javaScriptCanAccessClipboard"));
+        call<void> (prefs, "setValue:forKey:", getNSNumberBool (options->enableJavascriptClipboardAccess), getNSString ("DOMPasteAllowed"));
+        call<void> (prefs, "setValue:forKey:", getNSNumberBool (options->enableJavascriptClipboardAccess), getNSString ("javaScriptCanAccessClipboard"));
 
         if (options->enableDebugMode)
             call<void> (prefs, "setValue:forKey:", getNSNumberBool (true), getNSString ("developerExtrasEnabled"));
@@ -1904,7 +1911,7 @@ private:
 
         HRESULT STDMETHODCALLTYPE Invoke (ICoreWebView2*, ICoreWebView2PermissionRequestedEventArgs* args) override
         {
-            if (args == nullptr)
+            if (args == nullptr || deletionCheckerRef->deleted)
                 return S_OK;
 
             auto permissionKind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
@@ -1912,8 +1919,10 @@ private:
             if (args->get_PermissionKind (std::addressof (permissionKind)) != S_OK)
                 return S_OK;
 
+            // NB: denying (rather than leaving it at the default) avoids the user getting a prompt
             if (permissionKind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ)
-                args->put_State (COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                args->put_State (ownerPimpl.options.enableJavascriptClipboardAccess ? COREWEBVIEW2_PERMISSION_STATE_ALLOW
+                                                                                    : COREWEBVIEW2_PERMISSION_STATE_DENY);
 
             return S_OK;
         }
