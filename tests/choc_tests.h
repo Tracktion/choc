@@ -343,6 +343,54 @@ inline void testContainerUtils (choc::test::TestProgress& progress)
         m.reset();
         CHOC_EXPECT_TRUE (m.size() == 0 && m.data() == nullptr);
     }
+
+    {
+        CHOC_TEST (SmallVectorAlignment)
+
+        struct alignas (16) Aligned16 { float data[4]; };
+        struct alignas (64) Aligned64 { float data[16]; };
+
+        static_assert (alignof (choc::SmallVector<Aligned16, 4>) >= 16);
+        static_assert (alignof (choc::SmallVector<Aligned64, 2>) >= 64);
+
+        auto isAligned = [] (const auto& v)
+        {
+            using ElementType = typename std::remove_reference_t<decltype (v)>::value_type;
+
+            for (auto& e : v)
+                if ((reinterpret_cast<size_t> (std::addressof (e)) & (alignof (ElementType) - 1u)) != 0)
+                    return false;
+
+            return true;
+        };
+
+        auto checkVector = [&] (auto& v, size_t numPreallocated)
+        {
+            using ElementType = typename std::remove_reference_t<decltype (v)>::value_type;
+
+            v.emplace_back();
+            CHOC_EXPECT_TRUE (isAligned (v)); // using internal storage
+
+            while (v.size() <= numPreallocated + 20)
+                v.push_back (ElementType {});
+
+            CHOC_EXPECT_TRUE (isAligned (v)); // using heap storage
+
+            auto copy = v;
+            CHOC_EXPECT_TRUE (isAligned (copy));
+            auto moved = std::move (copy);
+            CHOC_EXPECT_TRUE (isAligned (moved));
+
+            v.clear();
+            v.emplace_back();
+            CHOC_EXPECT_TRUE (isAligned (v)); // back to internal storage
+        };
+
+        choc::SmallVector<Aligned16, 4> v16;
+        choc::SmallVector<Aligned64, 2> v64;
+        checkVector (v16, 4);
+        checkVector (v64, 2);
+    }
 }
 
 inline void testStringUtilities (choc::test::TestProgress& progress)

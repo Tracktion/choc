@@ -20,6 +20,8 @@
 #define CHOC_SMALLVECTOR_HEADER_INCLUDED
 
 #include <algorithm>
+#include <cstdint>
+#include <new>
 #include "choc_Span.h"
 
 namespace choc
@@ -36,7 +38,15 @@ namespace choc
     It retains most of the same basic methods as std::vector, but without some of
     the more exotic tricks that the std library uses, just to avoid things getting
     too complicated.
+
+    The internal storage and any heap storage are both aligned to suit the
+    alignment requirements of ElementType, so it's fine to use over-aligned types.
 */
+#ifdef _MSC_VER
+ #pragma warning (push)
+ #pragma warning (disable: 4324) // structure was padded due to alignment specifier
+#endif
+
 template <typename ElementType, size_t numPreallocatedElements>
 struct SmallVector
 {
@@ -113,16 +123,24 @@ struct SmallVector
     bool operator!= (span<value_type>) const;
 
 private:
+    static constexpr size_t storageAlignment = std::max (alignof (value_type), alignof (uint64_t));
+
     value_type* elements;
     size_type numElements = 0, numAllocated = numPreallocatedElements;
-    uint64_t internalStorage[(numPreallocatedElements * sizeof (value_type) + sizeof (uint64_t) - 1) / sizeof (uint64_t)];
+    alignas (storageAlignment) uint64_t internalStorage[(numPreallocatedElements * sizeof (value_type) + sizeof (uint64_t) - 1) / sizeof (uint64_t)];
 
     void shrink (size_type);
     value_type* getInternalStorage() noexcept      { return reinterpret_cast<value_type*> (internalStorage); }
     bool isUsingInternalStorage() const noexcept   { return numAllocated <= numPreallocatedElements; }
     void resetToInternalStorage() noexcept;
     void freeHeapAndResetToInternalStorage() noexcept;
+    static value_type* allocateHeapStorage (size_type numElementsNeeded);
+    static void freeHeapStorage (value_type*) noexcept;
 };
+
+#ifdef _MSC_VER
+ #pragma warning (pop)
+#endif
 
 
 
@@ -274,9 +292,30 @@ void SmallVector<ElementType, preSize>::freeHeapAndResetToInternalStorage() noex
 {
     if (! isUsingInternalStorage())
     {
-        delete[] reinterpret_cast<char*> (elements);
+        freeHeapStorage (elements);
         resetToInternalStorage();
     }
+}
+
+template <typename ElementType, size_t preSize>
+typename SmallVector<ElementType, preSize>::value_type* SmallVector<ElementType, preSize>::allocateHeapStorage (size_type numElementsNeeded)
+{
+    auto numBytes = numElementsNeeded * sizeof (value_type);
+
+    // Only use the aligned overload when it's really needed, as it's unavailable on older OS runtimes (e.g. macOS < 10.13)
+    if constexpr (alignof (value_type) > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+        return static_cast<value_type*> (::operator new (numBytes, std::align_val_t (alignof (value_type))));
+    else
+        return static_cast<value_type*> (::operator new (numBytes));
+}
+
+template <typename ElementType, size_t preSize>
+void SmallVector<ElementType, preSize>::freeHeapStorage (value_type* storage) noexcept
+{
+    if constexpr (alignof (value_type) > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+        ::operator delete (storage, std::align_val_t (alignof (value_type)));
+    else
+        ::operator delete (storage);
 }
 
 template <typename ElementType, size_t preSize>
@@ -477,7 +516,7 @@ void SmallVector<ElementType, preSize>::reserve (size_type requiredNumElements)
 
         if (requiredNumElements > preSize)
         {
-            auto* newBuffer = reinterpret_cast<value_type*> (new char[requiredNumElements * sizeof (value_type)]);
+            auto* newBuffer = allocateHeapStorage (requiredNumElements);
 
             for (size_type i = 0; i < numElements; ++i)
             {
