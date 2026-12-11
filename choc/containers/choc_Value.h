@@ -20,6 +20,7 @@
 #define CHOC_VALUE_POOL_HEADER_INCLUDED
 
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 #include <string>
 #include <cstring>
