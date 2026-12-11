@@ -4322,6 +4322,50 @@ static void testZipFile (choc::test::TestProgress& progress)
     }
 
     {
+        CHOC_TEST (ZipFile_RejectsPathsOutsideTarget)
+
+        try
+        {
+            choc::file::TempFile tempFolder ("choc_test_tmp", "choc_zip", {});
+            auto targetFolder = tempFolder.file / "a" / "target";
+            auto absolutePath = (tempFolder.file / "absolute.txt").generic_string();
+            create_directories (targetFolder);
+
+            auto stream = std::make_shared<std::ostringstream> (std::ios::binary);
+
+            {
+                choc::zip::ZipWriter writer (stream);
+                writer.addFile ("normal.txt", "ok");
+                writer.addFile ("sub/../inside.txt", "ok");
+                writer.addFile ("../../escaped.txt", "bad");
+                writer.addFile ("sub/../../escaped2.txt", "bad");
+                writer.addFile (absolutePath, "bad");
+                writer.addFolder ("../../escapedFolder/");
+            }
+
+            auto readStream = std::make_shared<std::istringstream> (stream->str(), std::ios::binary);
+            choc::zip::ZipFile zipFile (readStream);
+            CHOC_EXPECT_EQ (zipFile.items.size(), 6u);
+
+            CHOC_EXPECT_TRUE (zipFile.items[0].uncompressToFile (targetFolder, true, false));
+            CHOC_EXPECT_TRUE (zipFile.items[1].uncompressToFile (targetFolder, true, false));
+            CHOC_EXPECT_THROW (zipFile.items[2].uncompressToFile (targetFolder, true, false));
+            CHOC_EXPECT_THROW (zipFile.items[3].uncompressToFile (targetFolder, true, false));
+            CHOC_EXPECT_THROW (zipFile.items[4].uncompressToFile (targetFolder, true, false));
+            CHOC_EXPECT_THROW (zipFile.items[5].uncompressToFile (targetFolder, true, false));
+            CHOC_EXPECT_THROW (zipFile.uncompressToFolder (targetFolder, true, false));
+
+            CHOC_EXPECT_TRUE (exists (targetFolder / "normal.txt"));
+            CHOC_EXPECT_TRUE (exists (targetFolder / "inside.txt"));
+            CHOC_EXPECT_FALSE (exists (tempFolder.file / "escaped.txt"));
+            CHOC_EXPECT_FALSE (exists (targetFolder.parent_path() / "escaped2.txt"));
+            CHOC_EXPECT_FALSE (exists (tempFolder.file / "absolute.txt"));
+            CHOC_EXPECT_FALSE (exists (tempFolder.file / "escapedFolder"));
+        }
+        CHOC_CATCH_UNEXPECTED_EXCEPTION
+    }
+
+    {
         CHOC_TEST (ZipWriter_FromStream)
 
         try

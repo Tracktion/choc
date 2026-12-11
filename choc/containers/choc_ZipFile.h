@@ -73,7 +73,10 @@ struct ZipFile
 
         /// Attempts to uncompress this entry to a file of the appropriate name
         /// and sub-path within the top-level folder specified.
-        /// Returns true if successful, and throws errors if things go wrong.
+        /// Returns true if successful, and throws errors if things go wrong,
+        /// including if the entry is a symlink, or if its name is an absolute
+        /// path or contains ".." elements that would place it outside the
+        /// target folder.
         bool uncompressToFile (const std::filesystem::path& targetFolder,
                                bool overwriteExistingFile,
                                bool setFileTime) const;
@@ -454,7 +457,16 @@ inline bool ZipFile::Item::uncompressToFile (const std::filesystem::path& target
     if (filename.empty())
         return true;
 
-    auto targetFile = targetFolder / filename;
+    // Refuse any entry whose name would resolve to somewhere outside the target
+    // folder, i.e. absolute paths, drive/UNC prefixes, or leading ".." elements
+    auto relativePath = std::filesystem::path (filename).lexically_normal();
+
+    if (relativePath.has_root_name()
+         || relativePath.has_root_directory()
+         || (! relativePath.empty() && *relativePath.begin() == ".."))
+        throw std::runtime_error ("Failed to uncompress " + filename + ": the path is outside the target folder");
+
+    auto targetFile = targetFolder / relativePath;
 
     if (isFolder())
     {
