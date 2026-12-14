@@ -22,6 +22,7 @@
 #include <string>
 #include <sstream>
 #include <stdio.h>
+#include "choc_Platform.h"
 
 #if CHOC_WINDOWS
  #undef  WIN32_LEAN_AND_MEAN
