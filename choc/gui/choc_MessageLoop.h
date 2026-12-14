@@ -383,7 +383,9 @@ struct MessageWindow
 {
     MessageWindow()
     {
-        className = "choc_" + std::to_string (rand());
+        // The address of this object makes the name unique among all the DLLs in the process
+        className = "choc_" + std::to_string (static_cast<uint32_t> (GetTickCount()))
+                      + "_" + std::to_string (reinterpret_cast<uintptr_t> (this));
 
         WNDCLASSEXA wc = {};
         wc.cbSize = sizeof (wc);
