@@ -21,6 +21,8 @@
 
 #include <string>
 #include <sstream>
+#include <stdexcept>
+#include <vector>
 #include <stdio.h>
 #include "choc_Platform.h"
 
