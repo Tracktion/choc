@@ -22,6 +22,7 @@
 #include <string>
 #include <sstream>
 #include <stdio.h>
+#include "choc_Platform.h"
 
 #if CHOC_WINDOWS
  #undef  WIN32_LEAN_AND_MEAN
@@ -31,6 +32,23 @@
  #define Rectangle Rectangle_renamed_to_avoid_name_collisions
  #include <windows.h>
  #undef Rectangle
+#else
+ #include <cerrno>
+ #include <cstring>
+ #include <stdexcept>
+
+ #if CHOC_APPLE || CHOC_LINUX || CHOC_BSD
+  #include <fcntl.h>
+  #include <spawn.h>
+  #include <unistd.h>
+  #include <sys/wait.h>
+
+  #if CHOC_APPLE
+   #include <crt_externs.h>
+  #else
+   extern char** environ;
+  #endif
+ #endif
 #endif
 
 namespace choc
@@ -257,6 +275,146 @@ inline std::string getErrnoString()
     return Helper::handleResult (strerror_r (errno, errorText, sizeof(errorText)), errorText);
 }
 
+#if CHOC_APPLE || CHOC_LINUX || CHOC_BSD
+
+// This spawns the shell directly rather than using popen(), because some popen()
+// implementations aren't thread-safe: e.g. before macOS 14, a pclose() on another thread
+// could make popen() silently fail to run the command, returning an empty output and
+// a status code of 127
+inline ProcessResult execute (std::string command, bool alsoReadStdErr)
+{
+    struct ScopedFD
+    {
+        ScopedFD() = default;
+        ScopedFD (const ScopedFD&) = delete;
+        ScopedFD& operator= (const ScopedFD&) = delete;
+        ~ScopedFD()     { reset(); }
+
+        void reset()
+        {
+            if (fd >= 0)
+                ::close (fd);
+
+            fd = -1;
+        }
+
+        int fd = -1;
+    };
+
+    struct SpawnFileActions
+    {
+        SpawnFileActions()      { initialised = ::posix_spawn_file_actions_init (&actions) == 0; }
+        ~SpawnFileActions()     { if (initialised) ::posix_spawn_file_actions_destroy (&actions); }
+
+        posix_spawn_file_actions_t actions;
+        bool initialised = false;
+    };
+
+    struct SpawnAttributes
+    {
+        SpawnAttributes()       { initialised = ::posix_spawnattr_init (&attributes) == 0; }
+        ~SpawnAttributes()      { if (initialised) ::posix_spawnattr_destroy (&attributes); }
+
+        posix_spawnattr_t attributes;
+        bool initialised = false;
+    };
+
+    auto throwError = [] (const char* operation, int errorCode)
+    {
+        errno = errorCode;
+        throw std::runtime_error ("choc::execute() failed: " + std::string (operation) + " (" + getErrnoString() + ")");
+    };
+
+    auto check = [&] (int result, const char* operation)
+    {
+        if (result != 0)
+            throwError (operation, result);
+    };
+
+    if (alsoReadStdErr)
+        command += " 2>&1";
+
+    int pipeFDs[2];
+
+   #if CHOC_APPLE
+    if (::pipe (pipeFDs) != 0)
+        throwError ("pipe", errno);
+
+    ::fcntl (pipeFDs[0], F_SETFD, FD_CLOEXEC);
+    ::fcntl (pipeFDs[1], F_SETFD, FD_CLOEXEC);
+   #else
+    if (::pipe2 (pipeFDs, O_CLOEXEC) != 0)
+        throwError ("pipe", errno);
+   #endif
+
+    ScopedFD readEnd, writeEnd;
+    readEnd.fd = pipeFDs[0];
+    writeEnd.fd = pipeFDs[1];
+
+    SpawnFileActions fileActions;
+    SpawnAttributes spawnAttributes;
+
+    if (! (fileActions.initialised && spawnAttributes.initialised))
+        throwError ("posix_spawn initialisation", ENOMEM);
+
+    // The child gets the null device as its stdin, so it can never block waiting for input
+    check (::posix_spawn_file_actions_addopen (&fileActions.actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0), "posix_spawn_file_actions_addopen");
+    check (::posix_spawn_file_actions_adddup2 (&fileActions.actions, writeEnd.fd, STDOUT_FILENO), "posix_spawn_file_actions_adddup2");
+
+   #if CHOC_APPLE
+    // Only the child's standard streams are inherited, so it can't hold on to any
+    // other file descriptors, such as pipes being used by other threads
+    check (::posix_spawnattr_setflags (&spawnAttributes.attributes, POSIX_SPAWN_CLOEXEC_DEFAULT), "posix_spawnattr_setflags");
+    check (::posix_spawn_file_actions_addinherit_np (&fileActions.actions, STDERR_FILENO), "posix_spawn_file_actions_addinherit_np");
+
+    auto environment = *::_NSGetEnviron();
+   #else
+    auto environment = ::environ;
+   #endif
+
+    char shellName[] = "sh";
+    char commandFlag[] = "-c";
+    char* arguments[] = { shellName, commandFlag, command.data(), nullptr };
+
+    pid_t pid = 0;
+    check (::posix_spawn (&pid, "/bin/sh", &fileActions.actions, &spawnAttributes.attributes, arguments, environment), "posix_spawn");
+
+    // Close our copy of the write end, so that the pipe reports end-of-file once the child (and anything it launches) has exited
+    writeEnd.reset();
+
+    std::string output;
+
+    for (;;)
+    {
+        char buffer[4096];
+        auto bytesRead = ::read (readEnd.fd, buffer, sizeof (buffer));
+
+        if (bytesRead < 0 && errno == EINTR)
+            continue;
+
+        if (bytesRead <= 0)
+            break;
+
+        try
+        {
+            output.append (buffer, static_cast<size_t> (bytesRead));
+        }
+        catch (...) { break; }
+    }
+
+    readEnd.reset();
+
+    int status = 0;
+
+    while (::waitpid (pid, &status, 0) < 0)
+        if (errno != EINTR)
+            throwError ("waitpid", errno);
+
+    return { std::move (output), status };
+}
+
+#else
+
 inline ProcessResult execute (std::string command, bool alsoReadStdErr)
 {
     if (alsoReadStdErr)
@@ -288,6 +446,7 @@ inline ProcessResult execute (std::string command, bool alsoReadStdErr)
     return { result.str(), status };
 }
 
+#endif
 #endif
 
 } // namespace choc

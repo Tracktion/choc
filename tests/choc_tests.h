@@ -4752,6 +4752,32 @@ static void testExecute (choc::test::TestProgress& progress)
 
         auto r2 = choc::execute ("skfgdgj", true);
         CHOC_EXPECT_NE (r2.statusCode, 0);
+        CHOC_EXPECT_TRUE (choc::text::contains (r2.output, "skfgdgj"));
+    }
+    CHOC_CATCH_UNEXPECTED_EXCEPTION
+
+    try
+    {
+        CHOC_TEST (ConcurrentExec)
+        std::atomic<int> numFailures { 0 };
+        std::vector<std::thread> threads;
+
+        for (int i = 0; i < 8; ++i)
+            threads.emplace_back ([&]
+            {
+                for (int j = 0; j < 50; ++j)
+                {
+                    auto r = choc::execute ("echo xyz", true);
+
+                    if (r.statusCode != 0 || ! choc::text::contains (r.output, "xyz"))
+                        ++numFailures;
+                }
+            });
+
+        for (auto& t : threads)
+            t.join();
+
+        CHOC_EXPECT_EQ (numFailures.load(), 0);
     }
     CHOC_CATCH_UNEXPECTED_EXCEPTION
 }
